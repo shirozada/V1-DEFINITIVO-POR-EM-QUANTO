@@ -1,0 +1,1240 @@
+-- ============================================================
+-- APOKALYPSE 混沌 | Auto Parry + Aim Lock + Teclas Custom
+-- Correção: R genéricos (Action3/Action4) restaurados no ehSoco
+--           + whitelist (Destroyer R) ignora checagem de velocidade
+-- ============================================================
+
+local success, err = pcall(function()
+
+local Players              = game:GetService("Players")
+local TweenService         = game:GetService("TweenService")
+local VirtualInputManager  = game:GetService("VirtualInputManager")
+local RunService           = game:GetService("RunService")
+local UserInputService     = game:GetService("UserInputService")
+local LocalPlayer          = Players.LocalPlayer
+
+local Config = {
+    ParryAtivo     = false,
+    DistanciaMax   = 15,
+    VelocidadeMax  = 30,
+    DelaySoco      = 0.35,
+    DelayVampiro   = 0.15,
+    DelayKendo     = 0.15,
+    
+    DelayMuayThaiR = 0.45, 
+    DelayWhitelistR = 0.15,
+    
+    AimLockAtivo   = false,
+    AimDistanciaMax = 120,
+    AimFOVMax      = 60,
+    AimAlturaExtra = 1,
+    AimSuavidade   = 0.25,
+    AimRotacionar  = true,
+    AimSuavidadeChar = 12,
+    AimDebug       = true,
+    TeclaToggleParry = Enum.KeyCode.K,
+    TeclaToggleAim   = Enum.KeyCode.H,
+    TeclaNextAim     = Enum.KeyCode.J,
+    TeclaParry       = Enum.KeyCode.F,
+}
+
+local capturingKey = false
+local bindConn = nil
+local bindTimeoutToken = 0
+local toggleParryFn = function() end
+
+local BlacklistAnims = { ["107546386335957"] = "Dash Frente" }
+local WhitelistAnims = {
+    ["93714225208571"] = "R - Action3",
+    ["95087908252024"] = "R - Action4",
+}
+local KendoIDs = {
+    ["138879764141061"] = { Nome = "Kendo M1", Delay = 0.15 },
+    ["71126000171857"] = { Nome = "Kendo R", Delay = 0.50 },
+}
+local MuayThaiIDs = {
+    ["103227008734052"] = { Nome = "Muay Thai M1-1", Delay = 0.15 },
+    ["121211513408313"] = { Nome = "Muay Thai M1-2", Delay = 0.15 },
+    ["95850588860107"]  = { Nome = "Muay Thai M1-3", Delay = 0.15 },
+    ["79314857575496"]  = { Nome = "Muay Thai M1-4", Delay = 0.15 },
+    ["108091829729254"] = { Nome = "Muay Thai R", UseConfigDelay = "DelayMuayThaiR" }, 
+}
+local NomesIgnorados = {
+    "dash", "dodge", "skate", "roll", "run", "jump", "fall", "flip",
+    "equip", "draw", "pull", "stance", "sheathe", "style", "feint", "cancel", "fake"
+}
+local VampiroIDs = {
+    "108396674048832", "85268909291243", "77941425490793"
+}
+
+local ultimasPosicoes = {}
+local velocidadesReais = {}
+
+RunService.Heartbeat:Connect(function(dt)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local root = p.Character:FindFirstChild("HumanoidRootPart")
+            if root then
+                local pos = root.Position
+                local lastPos = ultimasPosicoes[p.Name]
+                if lastPos and dt > 0 then
+                    velocidadesReais[p.Name] = (pos - lastPos).Magnitude / dt
+                end
+                ultimasPosicoes[p.Name] = pos
+            end
+        end
+    end
+end)
+
+local Conexoes           = {}
+local UltimoParryVampiro = {}
+local UltimoParryKendo   = {}
+local UltimoParryMuayThai= {}
+local UltimoParryOutros  = {}
+local FEmAndamento       = false
+
+local function limparConexoes()
+    for _, c in ipairs(Conexoes) do pcall(function() c:Disconnect() end) end
+    table.clear(Conexoes)
+    table.clear(UltimoParryVampiro)
+    table.clear(UltimoParryKendo)
+    table.clear(UltimoParryMuayThai)
+    table.clear(UltimoParryOutros)
+end
+
+local function registrarConexao(conn)
+    table.insert(Conexoes, conn)
+    return conn
+end
+
+local function apertarParry()
+    if FEmAndamento then return end
+    FEmAndamento = true
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true, Config.TeclaParry, false, game)
+        task.wait(0.12)
+        VirtualInputManager:SendKeyEvent(false, Config.TeclaParry, false, game)
+    end)
+    FEmAndamento = false
+end
+
+local function ehAcaoLike(prio)
+    return prio == Enum.AnimationPriority.Action or prio == Enum.AnimationPriority.Action2 or prio == Enum.AnimationPriority.Action3 or prio == Enum.AnimationPriority.Action4
+end
+
+local function ehVampiro(animId)
+    local id = animId and animId:match("%d+")
+    if not id then return false end
+    for _, v in ipairs(VampiroIDs) do if id == v then return true end end
+    return false
+end
+
+local function getKendoDelay(animId)
+    local id = animId and animId:match("%d+")
+    if not id then return Config.DelaySoco end
+    local info = KendoIDs[id]
+    return info and info.Delay or Config.DelaySoco
+end
+
+local function getMuayThaiDelay(animId)
+    local id = animId and animId:match("%d+")
+    if not id then return Config.DelaySoco end
+    local info = MuayThaiIDs[id]
+    if info then
+        if info.UseConfigDelay then return Config[info.UseConfigDelay] end
+        return info.Delay or Config.DelaySoco
+    end
+    return Config.DelaySoco
+end
+
+local function verificarVelocidadeFinal(nome)
+    local velReal = velocidadesReais[nome] or 0
+    if velReal > Config.VelocidadeMax then
+        print(("🚫 PARRY CANCELADO! Dash detectado (Vel: %.1f)"):format(velReal))
+        return false
+    end
+    return true
+end
+
+local function ehSoco(track, nome)
+    local anim = track.Animation
+    if not anim then return false end
+    local animId = anim.AnimationId
+    if not animId then return false end
+    local id = animId:match("%d+")
+    if not id then return false end
+    
+    if KendoIDs[id] then return true end
+    if MuayThaiIDs[id] then return true end
+    if WhitelistAnims[id] then return true end
+    if BlacklistAnims[id] then return false end
+    
+    local nomeAnim = string.lower(anim.Name or "")
+    for _, palavra in ipairs(NomesIgnorados) do
+        if string.find(nomeAnim, palavra, 1, true) then return false end
+    end
+    local velReal = velocidadesReais[nome] or 0
+    if velReal > Config.VelocidadeMax then return false end
+    local prio = track.Priority
+    -- ✅ CORREÇÃO 1: Action3/Action4 restaurados (R de Aikido, Seraphim, Taekwondo, Wingchun, Lutar, Karate, Persona)
+    if prio == Enum.AnimationPriority.Action or prio == Enum.AnimationPriority.Action2 
+    or prio == Enum.AnimationPriority.Action3 or prio == Enum.AnimationPriority.Action4 then
+        return true
+    end
+    return false
+end
+
+local function monitorar(char, nome)
+    local hum = char:WaitForChild("Humanoid", 5)
+    if not hum then return end
+    local animator = hum:WaitForChild("Animator", 5)
+    if not animator then return end
+
+    registrarConexao(animator.AnimationPlayed:Connect(function(track)
+        if not Config.ParryAtivo then return end
+        local anim = track.Animation
+        local animId = anim and anim.AnimationId
+        if not animId then return end
+        local id = animId:match("%d+")
+        if not id then return end
+        local meuChar   = LocalPlayer.Character
+        local meuRoot   = meuChar and meuChar:FindFirstChild("HumanoidRootPart")
+        local rootInimigo = char:FindFirstChild("HumanoidRootPart")
+        if not (meuRoot and rootInimigo) then return end
+        local dist = (meuRoot.Position - rootInimigo.Position).Magnitude
+        if Config.DebugAnims and dist <= Config.DistanciaMax then
+            print(("[DEBUG] ID: %s | Nome: %s | Vel: %.1f | Prio:%s | Dist: %.1f"):format(id, anim.Name or "SemNome", velocidadesReais[nome] or 0, tostring(track.Priority), dist))
+        end
+        local prio = track.Priority
+        if prio == Enum.AnimationPriority.Idle or prio == Enum.AnimationPriority.Movement or prio == Enum.AnimationPriority.Core then return end
+        if dist > Config.DistanciaMax then return end
+        local agora = tick()
+        local isWhitelist = WhitelistAnims[id] ~= nil
+        local isKendo = KendoIDs[id] ~= nil
+        local isMuayThai = MuayThaiIDs[id] ~= nil
+
+        if ehVampiro(animId) then
+            if (agora - (UltimoParryVampiro[nome] or 0)) > 0.25 then
+                UltimoParryVampiro[nome] = agora
+                local c = false
+                local cS = track.Stopped:Connect(function() c = true end)
+                task.delay(Config.DelayVampiro, function()
+                    cS:Disconnect()
+                    if not Config.ParryAtivo then return end
+                    if c or not track.IsPlaying then print(("🚫 FINTA VAMP DETECTADA! %s"):format(nome)); return end
+                    if verificarVelocidadeFinal(nome) then apertarParry(); print("🛡️ PARRY VAMP! " .. nome) end
+                end)
+            end
+            return
+        end
+        
+        if isKendo then
+            if (agora - (UltimoParryKendo[nome] or 0)) > 0.25 then
+                UltimoParryKendo[nome] = agora
+                local c = false
+                local cS = track.Stopped:Connect(function() c = true end)
+                local cI = animator.AnimationPlayed:Connect(function(nT)
+                    if nT ~= track and nT.Animation and nT.Animation.AnimationId ~= animId and ehAcaoLike(nT.Priority) then c = true end
+                end)
+                task.delay(getKendoDelay(animId), function()
+                    cS:Disconnect(); cI:Disconnect()
+                    if not Config.ParryAtivo then return end
+                    if c or not track.IsPlaying or (track.TimePosition < 0.05 and track.Speed == 0) then
+                        print(("🚫 FINTA KENDO DETECTADA! %s"):format(nome)); return
+                    end
+                    if verificarVelocidadeFinal(nome) then apertarParry(); print(("🛡️ PARRY KENDO! %s | %s"):format(nome, KendoIDs[id].Nome)) end
+                end)
+            end
+            return
+        end
+
+        if isMuayThai then
+            if (agora - (UltimoParryMuayThai[nome] or 0)) > 0.25 then
+                UltimoParryMuayThai[nome] = agora
+                local c = false
+                local cS = track.Stopped:Connect(function() c = true end)
+                local cI = animator.AnimationPlayed:Connect(function(nT)
+                    if nT ~= track and nT.Animation and nT.Animation.AnimationId ~= animId and ehAcaoLike(nT.Priority) then c = true end
+                end)
+                task.delay(getMuayThaiDelay(animId), function()
+                    cS:Disconnect(); cI:Disconnect()
+                    if not Config.ParryAtivo then return end
+                    if c or not track.IsPlaying or (track.TimePosition < 0.05 and track.Speed == 0) then
+                        print(("🚫 FINTA MUAY THAI DETECTADA! %s"):format(nome)); return
+                    end
+                    if verificarVelocidadeFinal(nome) then apertarParry(); print(("🛡️ PARRY MUAY THAI! %s | %s"):format(nome, MuayThaiIDs[id].Nome)) end
+                end)
+            end
+            return
+        end
+
+        if not ehSoco(track, nome) then return end
+        if (agora - (UltimoParryOutros[nome] or 0)) > 0.4 then
+            UltimoParryOutros[nome] = agora
+            local d = isWhitelist and Config.DelayWhitelistR or Config.DelaySoco
+            local c = false
+            local cS = track.Stopped:Connect(function() c = true end)
+            local cI = animator.AnimationPlayed:Connect(function(nT)
+                if nT ~= track and nT.Animation and nT.Animation.AnimationId ~= animId and ehAcaoLike(nT.Priority) then c = true end
+            end)
+            task.delay(d, function()
+                cS:Disconnect(); cI:Disconnect()
+                if not Config.ParryAtivo then return end
+                if not isWhitelist and (c or not track.IsPlaying or (track.TimePosition < 0.05 and track.Speed == 0)) then
+                    print(("🚫 FINTA DETECTADA! %s | %s"):format(nome, anim.Name or id)); return
+                end
+                -- ✅ CORREÇÃO 2: whitelist (Destroyer R) ignora checagem de velocidade (R tem dash próprio)
+                if isWhitelist or verificarVelocidadeFinal(nome) then
+                    apertarParry()
+                    local tipo = isWhitelist and "PARRY R!" or "PARRY SOCO!"
+                    print(("🛡️ %s %s | %s"):format(tipo, nome, anim.Name or id))
+                end
+            end)
+        end
+    end))
+end
+
+local function iniciarParry()
+    limparConexoes()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then monitorar(p.Character, p.Name) end
+    end
+    registrarConexao(Players.PlayerAdded:Connect(function(p)
+        registrarConexao(p.CharacterAdded:Connect(function(char)
+            if Config.ParryAtivo then monitorar(char, p.Name) end
+        end))
+    end))
+    registrarConexao(Players.PlayerRemoving:Connect(function(p)
+        UltimoParryVampiro[p.Name] = nil
+        UltimoParryKendo[p.Name]  = nil
+        UltimoParryMuayThai[p.Name]= nil
+        UltimoParryOutros[p.Name] = nil
+        ultimasPosicoes[p.Name] = nil
+        velocidadesReais[p.Name] = nil
+    end))
+    print("✅ APOKALYPSE ATIVADO.")
+end
+
+local aimAlvo = nil
+local aimConexoes = {}
+local atualizarUIAimLock = nil
+local function getCamera() return workspace.CurrentCamera end
+
+local function aimGetAlvoCrosshair()
+    local cam = getCamera()
+    if not cam then return nil end
+    local meuChar = LocalPlayer.Character
+    if not meuChar then return nil end
+    local center = Vector2.new(cam.ViewportSize.X/2, cam.ViewportSize.Y/2)
+    local ray = cam:ViewportPointToRay(center.X, center.Y)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { meuChar }
+    local ok, result = pcall(function() return workspace:Raycast(ray.Origin, ray.Direction * Config.AimDistanciaMax, params) end)
+    if ok and result then
+        local char = result.Instance:FindFirstAncestorOfClass("Model")
+        if char then
+            local plr = Players:GetPlayerFromCharacter(char)
+            if plr and plr ~= LocalPlayer then return plr end
+        end
+    end
+    return nil
+end
+
+local function aimGetAlvoProximo()
+    local cam = getCamera()
+    if not cam then return nil end
+    local look = cam.CFrame.LookVector
+    local cosFOV = math.cos(math.rad(Config.AimFOVMax))
+    local melhor, melhorScore = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local root = p.Character:FindFirstChild("HumanoidRootPart")
+            local hum = p.Character:FindFirstChildOfClass("Humanoid")
+            if root and hum and hum.Health > 0 then
+                local diff = root.Position - cam.CFrame.Position
+                local dist = diff.Magnitude
+                if dist <= Config.AimDistanciaMax then
+                    local dot = look:Dot(diff.Unit)
+                    if dot >= cosFOV then
+                        local score = dist * (1 - dot + 0.1)
+                        if score < melhorScore then melhor, melhorScore = p, score end
+                    end
+                end
+            end
+        end
+    end
+    return melhor
+end
+
+local function aimGetAlvo()
+    return aimGetAlvoCrosshair() or aimGetAlvoProximo()
+end
+
+local function aimDestravar(motivo)
+    if Config.AimDebug and motivo then print("🔓 Aim Lock liberado: " .. motivo) end
+    Config.AimLockAtivo = false
+    aimAlvo = nil
+    for _, c in ipairs(aimConexoes) do pcall(function() c:Disconnect() end) end
+    table.clear(aimConexoes)
+    if atualizarUIAimLock then atualizarUIAimLock() end
+end
+
+local function aimMonitorarAlvo(plr)
+    for _, c in ipairs(aimConexoes) do pcall(function() c:Disconnect() end) end
+    table.clear(aimConexoes)
+    if not plr then return end
+    local char = plr.Character
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            table.insert(aimConexoes, hum.Died:Connect(function() aimDestravar("alvo morreu") end))
+        end
+    end
+    table.insert(aimConexoes, plr.CharacterRemoving:Connect(function() aimDestravar("alvo saiu") end))
+end
+
+local function aimTravar(plr)
+    Config.AimLockAtivo = true
+    if plr then
+        aimAlvo = plr
+        aimMonitorarAlvo(plr)
+        if Config.AimDebug then print("🔒 Aim Lock em: " .. plr.Name) end
+    else
+        aimAlvo = nil
+        if Config.AimDebug then print("🔍 Aim Lock ativado em modo BUSCA (nenhum alvo ainda)") end
+    end
+    if atualizarUIAimLock then atualizarUIAimLock() end
+end
+
+local function aimToggle()
+    print("🔘 aimToggle chamado | Ativo atual: " .. tostring(Config.AimLockAtivo))
+    if Config.AimLockAtivo then
+        aimDestravar("toggle manual")
+    else
+        aimTravar(aimGetAlvo())
+    end
+end
+
+local function aimProximoAlvo()
+    if not Config.AimLockAtivo then aimToggle() return end
+    local cam = getCamera(); if not cam then return end
+    local look = cam.CFrame.LookVector
+    local cosFOV = math.cos(math.rad(Config.AimFOVMax))
+    local candidatos = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p ~= aimAlvo and p.Character then
+            local root = p.Character:FindFirstChild("HumanoidRootPart")
+            local hum = p.Character:FindFirstChildOfClass("Humanoid")
+            if root and hum and hum.Health > 0 then
+                local diff = root.Position - cam.CFrame.Position
+                local dist = diff.Magnitude
+                if dist <= Config.AimDistanciaMax then
+                    local dot = look:Dot(diff.Unit)
+                    if dot >= cosFOV then
+                        table.insert(candidatos, { plr = p, score = dist * (1 - dot + 0.1) })
+                    end
+                end
+            end
+        end
+    end
+    if #candidatos == 0 then
+        if Config.AimDebug then print("⚠️ Aim Lock: nenhum outro alvo disponivel") end
+        return
+    end
+    table.sort(candidatos, function(a,b) return a.score < b.score end)
+    aimTravar(candidatos[1].plr)
+end
+
+RunService:BindToRenderStep("ApokalypseAimLock", 500, function(dt)
+    if not Config.AimLockAtivo then return end
+    local cam = getCamera(); if not cam then return end
+
+    if not aimAlvo then
+        local achou = aimGetAlvo()
+        if achou then
+            aimAlvo = achou
+            aimMonitorarAlvo(achou)
+            if Config.AimDebug then print("🎯 Aim Lock achou alvo: " .. achou.Name) end
+            if atualizarUIAimLock then atualizarUIAimLock() end
+        end
+        return
+    end
+
+    local char = aimAlvo.Character
+    if not char then aimDestravar("sem char") return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then aimDestravar("morreu") return end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then aimDestravar("sem root") return end
+
+    local alvoPos = root.Position + Vector3.new(0, Config.AimAlturaExtra, 0)
+    local camCF = cam.CFrame
+    local dist = (alvoPos - camCF.Position).Magnitude
+    if dist > Config.AimDistanciaMax then aimDestravar("fora de alcance") return end
+
+    local targetCF = CFrame.lookAt(camCF.Position, alvoPos)
+    cam.CFrame = camCF:Lerp(targetCF, math.clamp(1 - Config.AimSuavidade, 0, 1))
+
+    if Config.AimRotacionar then
+        local meuChar = LocalPlayer.Character
+        if meuChar then
+            local meuRoot = meuChar:FindFirstChild("HumanoidRootPart")
+            if meuRoot then
+                local look = Vector3.new(root.Position.X, meuRoot.Position.Y, root.Position.Z)
+                local targetCharCF = CFrame.lookAt(meuRoot.Position, look)
+                meuRoot.CFrame = meuRoot.CFrame:Lerp(targetCharCF, math.clamp(dt * Config.AimSuavidadeChar, 0, 0.5))
+            end
+        end
+    end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if capturingKey then return end
+    if input.KeyCode == Config.TeclaToggleParry then
+        toggleParryFn()
+    elseif input.KeyCode == Config.TeclaToggleAim then
+        aimToggle()
+    elseif input.KeyCode == Config.TeclaNextAim then
+        aimProximoAlvo()
+    end
+end)
+
+local function criarPainel()
+    local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+    local antigo = playerGui:FindFirstChild("ApokalypseUI")
+    if antigo then antigo:Destroy() end
+
+    local ScreenGui = Instance.new("ScreenGui")
+    ScreenGui.Name = "ApokalypseUI"
+    ScreenGui.ResetOnSpawn = false
+    ScreenGui.Parent = playerGui
+
+    local ColorBgDark   = Color3.fromRGB(8, 8, 8)
+    local ColorBgSide   = Color3.fromRGB(12, 12, 12)
+    local ColorBox      = Color3.fromRGB(18, 18, 18)
+    local ColorWhite    = Color3.fromRGB(255, 255, 255)
+    local ColorText     = Color3.fromRGB(240, 240, 240)
+    local ColorGray     = Color3.fromRGB(130, 130, 130)
+    local ColorDarkGray = Color3.fromRGB(45, 45, 45)
+    local ColorGreen    = Color3.fromRGB(30, 200, 80)
+    local IMAGE_ID = "rbxthumb://type=Asset&id=95506967771629&w=150&h=150"
+
+    local function makeDraggable(frame)
+        local dragging, dragInput, dragStart, startPos
+        frame.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true; dragStart = input.Position; startPos = frame.Position
+                input.Changed:Connect(function()
+                    if input.UserInputState == Enum.UserInputState.End then dragging = false end
+                end)
+            end
+        end)
+        frame.InputChanged:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+                dragInput = input
+            end
+        end)
+        UserInputService.InputChanged:Connect(function(input)
+            if input == dragInput and dragging then
+                local delta = input.Position - dragStart
+                frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            end
+        end)
+    end
+
+    local iconFrame = Instance.new("Frame")
+    iconFrame.Size = UDim2.new(0, 50, 0, 50)
+    iconFrame.Position = UDim2.new(0.05, 0, 0.3, 0)
+    iconFrame.BackgroundColor3 = ColorBgDark
+    iconFrame.Parent = ScreenGui
+    Instance.new("UICorner", iconFrame).CornerRadius = UDim.new(0, 10)
+    local si = Instance.new("UIStroke", iconFrame); si.Color = ColorWhite; si.Thickness = 1.5
+
+    local imgF = Instance.new("ImageLabel")
+    imgF.Size = UDim2.new(1, 0, 1, 0)
+    imgF.BackgroundTransparency = 1
+    imgF.Image = IMAGE_ID
+    imgF.ScaleType = Enum.ScaleType.Crop
+    imgF.Parent = iconFrame
+    Instance.new("UICorner", imgF).CornerRadius = UDim.new(0, 10)
+
+    local btnAbrir = Instance.new("TextButton")
+    btnAbrir.Size = UDim2.new(1, 0, 1, 0)
+    btnAbrir.BackgroundTransparency = 1
+    btnAbrir.Text = ""
+    btnAbrir.Parent = iconFrame
+    makeDraggable(iconFrame)
+
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Size = UDim2.new(0, 700, 0, 450)
+    mainFrame.Position = UDim2.new(0.5, -350, 0.5, -225)
+    mainFrame.BackgroundColor3 = ColorBgDark
+    mainFrame.Visible = false
+    mainFrame.Parent = ScreenGui
+    Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 10)
+    local sm1 = Instance.new("UIStroke", mainFrame); sm1.Color = ColorWhite; sm1.Thickness = 1.2
+    local sm2 = Instance.new("UIStroke", mainFrame); sm2.Color = ColorWhite; sm2.Thickness = 7; sm2.Transparency = 0.85
+    makeDraggable(mainFrame)
+
+    local topBar = Instance.new("Frame")
+    topBar.Size = UDim2.new(1, 0, 0, 65)
+    topBar.BackgroundTransparency = 1
+    topBar.Parent = mainFrame
+
+    local headerIconBg = Instance.new("Frame")
+    headerIconBg.Size = UDim2.new(0, 40, 0, 40)
+    headerIconBg.Position = UDim2.new(0, 20, 0.5, -20)
+    headerIconBg.BackgroundColor3 = ColorBox
+    headerIconBg.Parent = topBar
+    Instance.new("UICorner", headerIconBg).CornerRadius = UDim.new(0, 8)
+
+    local headerImg = Instance.new("ImageLabel")
+    headerImg.Size = UDim2.new(1, 0, 1, 0)
+    headerImg.BackgroundTransparency = 1
+    headerImg.Image = IMAGE_ID
+    headerImg.ScaleType = Enum.ScaleType.Crop
+    headerImg.Parent = headerIconBg
+    Instance.new("UICorner", headerImg).CornerRadius = UDim.new(0, 8)
+
+    local titulo = Instance.new("TextLabel")
+    titulo.Size = UDim2.new(0, 300, 1, 0)
+    titulo.Position = UDim2.new(0, 70, 0, 0)
+    titulo.BackgroundTransparency = 1
+    titulo.Text = "APOKALYPSE 混沌"
+    titulo.TextColor3 = ColorWhite
+    titulo.Font = Enum.Font.GothamBold
+    titulo.TextSize = 20
+    titulo.TextXAlignment = Enum.TextXAlignment.Left
+    titulo.Parent = topBar
+
+    local btnMinTop = Instance.new("TextButton")
+    btnMinTop.Size = UDim2.new(0, 30, 0, 30)
+    btnMinTop.Position = UDim2.new(1, -80, 0.5, -15)
+    btnMinTop.BackgroundTransparency = 1
+    btnMinTop.Text = "-"
+    btnMinTop.TextColor3 = ColorWhite
+    btnMinTop.Font = Enum.Font.GothamBold
+    btnMinTop.TextSize = 24
+    btnMinTop.Parent = topBar
+
+    local btnXTop = Instance.new("TextButton")
+    btnXTop.Size = UDim2.new(0, 30, 0, 30)
+    btnXTop.Position = UDim2.new(1, -40, 0.5, -15)
+    btnXTop.BackgroundTransparency = 1
+    btnXTop.Text = "X"
+    btnXTop.TextColor3 = ColorWhite
+    btnXTop.Font = Enum.Font.GothamBold
+    btnXTop.TextSize = 16
+    btnXTop.Parent = topBar
+
+    local function cancelarBind()
+        if bindConn then pcall(function() bindConn:Disconnect() end); bindConn = nil end
+        capturingKey = false
+        bindTimeoutToken = bindTimeoutToken + 1
+    end
+
+    local function minimizePanel()
+        cancelarBind()
+        mainFrame.Visible = false
+        iconFrame.Visible = true
+    end
+    local function closeScript()
+        cancelarBind()
+        Config.ParryAtivo = false
+        Config.AimLockAtivo = false
+        limparConexoes()
+        for _, c in ipairs(aimConexoes) do pcall(function() c:Disconnect() end) end
+        table.clear(aimConexoes)
+        ScreenGui:Destroy()
+        print("✅ APOKALYPSE encerrado.")
+    end
+
+    btnAbrir.MouseButton1Click:Connect(function()
+        iconFrame.Visible = false
+        mainFrame.Visible = true
+        mainFrame.Size = UDim2.new(0, 0, 0, 0)
+        TweenService:Create(mainFrame, TweenInfo.new(0.3, Enum.EasingStyle.Quint), {Size = UDim2.new(0, 700, 0, 450)}):Play()
+    end)
+    btnMinTop.MouseButton1Click:Connect(minimizePanel)
+    btnXTop.MouseButton1Click:Connect(closeScript)
+
+    local lineTop = Instance.new("Frame")
+    lineTop.Size = UDim2.new(1, 0, 0, 1)
+    lineTop.Position = UDim2.new(0, 0, 0, 65)
+    lineTop.BackgroundColor3 = ColorWhite
+    lineTop.BackgroundTransparency = 0.85
+    lineTop.Parent = mainFrame
+
+    local sidebar = Instance.new("Frame")
+    sidebar.Size = UDim2.new(0, 180, 1, -66)
+    sidebar.Position = UDim2.new(0, 0, 0, 66)
+    sidebar.BackgroundColor3 = ColorBgSide
+    sidebar.Parent = mainFrame
+
+    local function createSideBtn(text, yPos)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -30, 0, 45)
+        btn.Position = UDim2.new(0, 15, 0, yPos)
+        btn.BackgroundColor3 = ColorBox
+        btn.Text = "  " .. text
+        btn.TextColor3 = ColorText
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 14
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+        btn.Parent = sidebar
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+        local pad = Instance.new("Frame")
+        pad.Size = UDim2.new(0, 4, 1, -20)
+        pad.Position = UDim2.new(0, 0, 0, 10)
+        pad.BackgroundColor3 = ColorWhite
+        pad.Visible = false
+        pad.Parent = btn
+        Instance.new("UICorner", pad).CornerRadius = UDim.new(1, 0)
+        return btn, pad
+    end
+
+    local btnTabParry, padParry = createSideBtn("Auto Parry", 20)
+    local btnTabAim,   padAim   = createSideBtn("Aim Lock", 75)
+    local btnTabKeys,  padKeys  = createSideBtn("Teclas", 130)
+
+    local function createActionButton(text, imgId, yPos, clickFunc)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -30, 0, 45)
+        btn.Position = UDim2.new(0, 15, 1, yPos)
+        btn.BackgroundColor3 = ColorBgDark
+        btn.Parent = sidebar
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+        local i = Instance.new("ImageLabel")
+        i.Size = UDim2.new(0, 20, 0, 20)
+        i.Position = UDim2.new(0, 15, 0.5, -10)
+        i.BackgroundTransparency = 1
+        i.Image = imgId
+        i.Parent = btn
+        local l = Instance.new("TextLabel")
+        l.Size = UDim2.new(1, -50, 1, 0)
+        l.Position = UDim2.new(0, 45, 0, 0)
+        l.BackgroundTransparency = 1
+        l.Text = text
+        l.TextColor3 = ColorWhite
+        l.Font = Enum.Font.GothamBold
+        l.TextSize = 13
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.Parent = btn
+        btn.MouseButton1Click:Connect(clickFunc)
+    end
+
+    createActionButton("Fechar Painel", "rbxassetid://7072725342", -105, minimizePanel)
+    createActionButton("Fechar Script", "rbxassetid://7072706620", -50, closeScript)
+
+    local contentFrame = Instance.new("Frame")
+    contentFrame.Size = UDim2.new(1, -181, 1, -66)
+    contentFrame.Position = UDim2.new(0, 181, 0, 66)
+    contentFrame.BackgroundTransparency = 1
+    contentFrame.Parent = mainFrame
+
+    local pageParry = Instance.new("Frame")
+    pageParry.Size = UDim2.new(1, 0, 1, 0)
+    pageParry.BackgroundTransparency = 1
+    pageParry.Visible = true
+    pageParry.Parent = contentFrame
+
+    local pageAim = Instance.new("Frame")
+    pageAim.Size = UDim2.new(1, 0, 1, 0)
+    pageAim.BackgroundTransparency = 1
+    pageAim.Visible = false
+    pageAim.Parent = contentFrame
+
+    local pageKeys = Instance.new("Frame")
+    pageKeys.Size = UDim2.new(1, 0, 1, 0)
+    pageKeys.BackgroundTransparency = 1
+    pageKeys.Visible = false
+    pageKeys.Parent = contentFrame
+
+    local function selectTab(selBtn, selPad, otherBtn, otherPad, selPage, otherPage)
+        selPad.Visible = true; selBtn.BackgroundColor3 = ColorBgSide; selBtn.TextColor3 = ColorWhite
+        otherPad.Visible = false; otherBtn.BackgroundColor3 = ColorBox; otherBtn.TextColor3 = ColorText
+        selPage.Visible = true; otherPage.Visible = false
+    end
+
+    btnTabParry.MouseButton1Click:Connect(function()
+        selectTab(btnTabParry, padParry, btnTabAim, padAim, pageParry, pageAim)
+        selectTab(btnTabParry, padParry, btnTabKeys, padKeys, pageParry, pageKeys)
+    end)
+    btnTabAim.MouseButton1Click:Connect(function()
+        selectTab(btnTabAim, padAim, btnTabParry, padParry, pageAim, pageParry)
+        selectTab(btnTabAim, padAim, btnTabKeys, padKeys, pageAim, pageKeys)
+    end)
+    btnTabKeys.MouseButton1Click:Connect(function()
+        selectTab(btnTabKeys, padKeys, btnTabParry, padParry, pageKeys, pageParry)
+        selectTab(btnTabKeys, padKeys, btnTabAim, padAim, pageKeys, pageAim)
+    end)
+    selectTab(btnTabParry, padParry, btnTabAim, padAim, pageParry, pageAim)
+    selectTab(btnTabParry, padParry, btnTabKeys, padKeys, pageParry, pageKeys)
+
+    local ct = Instance.new("TextLabel")
+    ct.Size = UDim2.new(1, -60, 0, 35)
+    ct.Position = UDim2.new(0, 30, 0, 25)
+    ct.BackgroundTransparency = 1
+    ct.Text = "Auto Parry"
+    ct.TextColor3 = ColorWhite
+    ct.Font = Enum.Font.GothamBold
+    ct.TextSize = 24
+    ct.TextXAlignment = Enum.TextXAlignment.Left
+    ct.Parent = pageParry
+
+    local cs = Instance.new("TextLabel")
+    cs.Size = UDim2.new(1, -60, 0, 20)
+    cs.Position = UDim2.new(0, 30, 0, 60)
+    cs.BackgroundTransparency = 1
+    cs.Text = "Muay Thai (M1 + R), Kendo e Destroyer ajustados."
+    cs.TextColor3 = ColorGray
+    cs.Font = Enum.Font.Gotham
+    cs.TextSize = 14
+    cs.TextXAlignment = Enum.TextXAlignment.Left
+    cs.Parent = pageParry
+
+    local boxToggle = Instance.new("Frame")
+    boxToggle.Size = UDim2.new(1, -60, 0, 75)
+    boxToggle.Position = UDim2.new(0, 30, 0, 100)
+    boxToggle.BackgroundColor3 = ColorBox
+    boxToggle.Parent = pageParry
+    Instance.new("UICorner", boxToggle).CornerRadius = UDim.new(0, 8)
+
+    local lblT = Instance.new("TextLabel")
+    lblT.Size = UDim2.new(1, -100, 0, 24)
+    lblT.Position = UDim2.new(0, 20, 0, 15)
+    lblT.BackgroundTransparency = 1
+    lblT.Text = "Auto Parry"
+    lblT.TextColor3 = ColorWhite
+    lblT.Font = Enum.Font.GothamBold
+    lblT.TextSize = 16
+    lblT.TextXAlignment = Enum.TextXAlignment.Left
+    lblT.Parent = boxToggle
+
+    local subT = Instance.new("TextLabel")
+    subT.Size = UDim2.new(1, -100, 0, 15)
+    subT.Position = UDim2.new(0, 20, 0, 42)
+    subT.BackgroundTransparency = 1
+    subT.Text = ("Ativa com a tecla %s"):format(Config.TeclaToggleParry.Name)
+    subT.TextColor3 = ColorGray
+    subT.Font = Enum.Font.Gotham
+    subT.TextSize = 12
+    subT.TextXAlignment = Enum.TextXAlignment.Left
+    subT.Parent = boxToggle
+
+    local swBg = Instance.new("Frame")
+    swBg.Size = UDim2.new(0, 50, 0, 26)
+    swBg.Position = UDim2.new(1, -70, 0.5, -13)
+    swBg.BackgroundColor3 = ColorDarkGray
+    swBg.Parent = boxToggle
+    Instance.new("UICorner", swBg).CornerRadius = UDim.new(1, 0)
+
+    local swThumb = Instance.new("Frame")
+    swThumb.Size = UDim2.new(0, 20, 0, 20)
+    swThumb.Position = UDim2.new(0, 3, 0.5, -10)
+    swThumb.BackgroundColor3 = ColorWhite
+    swThumb.Parent = swBg
+    Instance.new("UICorner", swThumb).CornerRadius = UDim.new(1, 0)
+
+    local swHit = Instance.new("TextButton")
+    swHit.Size = UDim2.new(1, 0, 1, 0)
+    swHit.BackgroundTransparency = 1
+    swHit.Text = ""
+    swHit.Parent = swBg
+
+    local function updateToggleUI()
+        if Config.ParryAtivo then
+            TweenService:Create(swBg, TweenInfo.new(0.2), {BackgroundColor3 = ColorWhite}):Play()
+            TweenService:Create(swThumb, TweenInfo.new(0.2), {Position = UDim2.new(1, -23, 0.5, -10), BackgroundColor3 = ColorBgDark}):Play()
+        else
+            TweenService:Create(swBg, TweenInfo.new(0.2), {BackgroundColor3 = ColorDarkGray}):Play()
+            TweenService:Create(swThumb, TweenInfo.new(0.2), {Position = UDim2.new(0, 3, 0.5, -10), BackgroundColor3 = ColorWhite}):Play()
+        end
+    end
+
+    toggleParryFn = function()
+        Config.ParryAtivo = not Config.ParryAtivo
+        updateToggleUI()
+        if Config.ParryAtivo then iniciarParry() else limparConexoes() end
+    end
+    swHit.MouseButton1Click:Connect(toggleParryFn)
+    updateToggleUI()
+
+    local boxSl = Instance.new("Frame")
+    boxSl.Size = UDim2.new(1, -60, 0, 75)
+    boxSl.Position = UDim2.new(0, 30, 0, 195)
+    boxSl.BackgroundColor3 = ColorBox
+    boxSl.Parent = pageParry
+    Instance.new("UICorner", boxSl).CornerRadius = UDim.new(0, 8)
+
+    local lblS = Instance.new("TextLabel")
+    lblS.Size = UDim2.new(1, -100, 0, 24)
+    lblS.Position = UDim2.new(0, 20, 0, 15)
+    lblS.BackgroundTransparency = 1
+    lblS.Text = "Auto Parry Distance"
+    lblS.TextColor3 = ColorWhite
+    lblS.Font = Enum.Font.GothamBold
+    lblS.TextSize = 16
+    lblS.TextXAlignment = Enum.TextXAlignment.Left
+    lblS.Parent = boxSl
+
+    local slCont = Instance.new("Frame")
+    slCont.Size = UDim2.new(0, 260, 0, 30)
+    slCont.Position = UDim2.new(1, -280, 0.5, -15)
+    slCont.BackgroundTransparency = 1
+    slCont.Parent = boxSl
+
+    local trBg = Instance.new("Frame")
+    trBg.Size = UDim2.new(1, -50, 0, 5)
+    trBg.Position = UDim2.new(0, 0, 0.5, -2.5)
+    trBg.BackgroundColor3 = ColorDarkGray
+    trBg.Parent = slCont
+    Instance.new("UICorner", trBg).CornerRadius = UDim.new(1, 0)
+
+    local trFl = Instance.new("Frame")
+    trFl.Size = UDim2.new(0.5, 0, 1, 0)
+    trFl.BackgroundColor3 = ColorWhite
+    trFl.Parent = trBg
+    Instance.new("UICorner", trFl).CornerRadius = UDim.new(1, 0)
+
+    local th = Instance.new("Frame")
+    th.Size = UDim2.new(0, 18, 0, 18)
+    th.Position = UDim2.new(0.5, -9, 0.5, -9)
+    th.BackgroundColor3 = ColorWhite
+    th.Parent = trBg
+    Instance.new("UICorner", th).CornerRadius = UDim.new(1, 0)
+
+    local thHit = Instance.new("TextButton")
+    thHit.Size = UDim2.new(2, 0, 3, 0)
+    thHit.Position = UDim2.new(0.5, -1, 0.5, -1.5)
+    thHit.BackgroundTransparency = 1
+    thHit.Text = ""
+    thHit.Parent = th
+
+    local vb = Instance.new("TextLabel")
+    vb.Size = UDim2.new(0, 40, 0, 28)
+    vb.Position = UDim2.new(1, -40, 0.5, -14)
+    vb.BackgroundColor3 = ColorBgDark
+    vb.Text = tostring(Config.DistanciaMax)
+    vb.TextColor3 = ColorWhite
+    vb.Font = Enum.Font.GothamBold
+    vb.TextSize = 13
+    vb.Parent = slCont
+    Instance.new("UICorner", vb).CornerRadius = UDim.new(0, 4)
+
+    local minD, maxD = 3, 30
+    local dragD = false
+    local function updD(d)
+        local p = math.clamp((d-minD)/(maxD-minD),0,1)
+        th.Position = UDim2.new(p,-9,0.5,-9)
+        trFl.Size = UDim2.new(p,0,1,0)
+        vb.Text = tostring(d)
+        Config.DistanciaMax = d
+    end
+    local function procD(input)
+        local p = math.clamp((input.Position.X - trBg.AbsolutePosition.X)/trBg.AbsoluteSize.X,0,1)
+        updD(math.floor(minD + (maxD-minD)*p + 0.5))
+    end
+    thHit.MouseButton1Down:Connect(function() dragD = true end)
+    trBg.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragD = true; procD(input)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragD = false end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragD and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then procD(input) end
+    end)
+    updD(Config.DistanciaMax)
+
+    local at = Instance.new("TextLabel")
+    at.Size = UDim2.new(1, -60, 0, 35)
+    at.Position = UDim2.new(0, 30, 0, 25)
+    at.BackgroundTransparency = 1
+    at.Text = "Aim Lock"
+    at.TextColor3 = ColorWhite
+    at.Font = Enum.Font.GothamBold
+    at.TextSize = 24
+    at.TextXAlignment = Enum.TextXAlignment.Left
+    at.Parent = pageAim
+
+    local asub = Instance.new("TextLabel")
+    asub.Size = UDim2.new(1, -60, 0, 20)
+    asub.Position = UDim2.new(0, 30, 0, 60)
+    asub.BackgroundTransparency = 1
+    asub.Text = ("Use a tecla %s para ativar/desativar."):format(Config.TeclaToggleAim.Name)
+    asub.TextColor3 = ColorGray
+    asub.Font = Enum.Font.Gotham
+    asub.TextSize = 13
+    asub.TextXAlignment = Enum.TextXAlignment.Left
+    asub.Parent = pageAim
+
+    local aBoxS = Instance.new("Frame")
+    aBoxS.Size = UDim2.new(1, -60, 0, 75)
+    aBoxS.Position = UDim2.new(0, 30, 0, 100)
+    aBoxS.BackgroundColor3 = ColorBox
+    aBoxS.Parent = pageAim
+    Instance.new("UICorner", aBoxS).CornerRadius = UDim.new(0, 8)
+
+    local aLblS = Instance.new("TextLabel")
+    aLblS.Size = UDim2.new(1, -100, 0, 24)
+    aLblS.Position = UDim2.new(0, 20, 0, 15)
+    aLblS.BackgroundTransparency = 1
+    aLblS.Text = "Status"
+    aLblS.TextColor3 = ColorWhite
+    aLblS.Font = Enum.Font.GothamBold
+    aLblS.TextSize = 16
+    aLblS.TextXAlignment = Enum.TextXAlignment.Left
+    aLblS.Parent = aBoxS
+
+    local aStatus = Instance.new("TextLabel")
+    aStatus.Size = UDim2.new(1, -100, 0, 24)
+    aStatus.Position = UDim2.new(0, 20, 0, 42)
+    aStatus.BackgroundTransparency = 1
+    aStatus.Text = "Desativado"
+    aStatus.TextColor3 = ColorGray
+    aStatus.Font = Enum.Font.GothamBold
+    aStatus.TextSize = 14
+    aStatus.TextXAlignment = Enum.TextXAlignment.Left
+    aStatus.Parent = aBoxS
+
+    local aBtnProx = Instance.new("TextButton")
+    aBtnProx.Size = UDim2.new(0, 110, 0, 30)
+    aBtnProx.Position = UDim2.new(1, -130, 0.5, -15)
+    aBtnProx.BackgroundColor3 = ColorBgDark
+    aBtnProx.TextColor3 = ColorWhite
+    aBtnProx.Font = Enum.Font.GothamBold
+    aBtnProx.TextSize = 11
+    aBtnProx.Text = ("Próximo (%s)"):format(Config.TeclaNextAim.Name)
+    aBtnProx.Parent = aBoxS
+    Instance.new("UICorner", aBtnProx).CornerRadius = UDim.new(0, 4)
+    aBtnProx.MouseButton1Click:Connect(aimProximoAlvo)
+
+    local aBoxH = Instance.new("Frame")
+    aBoxH.Size = UDim2.new(1, -60, 0, 75)
+    aBoxH.Position = UDim2.new(0, 30, 0, 195)
+    aBoxH.BackgroundColor3 = ColorBox
+    aBoxH.Parent = pageAim
+    Instance.new("UICorner", aBoxH).CornerRadius = UDim.new(0, 8)
+
+    local aLblH = Instance.new("TextLabel")
+    aLblH.Size = UDim2.new(1, -100, 0, 24)
+    aLblH.Position = UDim2.new(0, 20, 0, 15)
+    aLblH.BackgroundTransparency = 1
+    aLblH.Text = "Altura da Mira"
+    aLblH.TextColor3 = ColorWhite
+    aLblH.Font = Enum.Font.GothamBold
+    aLblH.TextSize = 16
+    aLblH.TextXAlignment = Enum.TextXAlignment.Left
+    aLblH.Parent = aBoxH
+
+    local aSubH = Instance.new("TextLabel")
+    aSubH.Size = UDim2.new(1, -100, 0, 15)
+    aSubH.Position = UDim2.new(0, 20, 0, 42)
+    aSubH.BackgroundTransparency = 1
+    aSubH.Text = "Ajuste para a câmera ficar mais reta (Pode ir até -2)."
+    aSubH.TextColor3 = ColorGray
+    aSubH.Font = Enum.Font.Gotham
+    aSubH.TextSize = 11
+    aSubH.TextXAlignment = Enum.TextXAlignment.Left
+    aSubH.Parent = aBoxH
+
+    local aSlCont = Instance.new("Frame")
+    aSlCont.Size = UDim2.new(0, 260, 0, 30)
+    aSlCont.Position = UDim2.new(1, -280, 0.5, -15)
+    aSlCont.BackgroundTransparency = 1
+    aSlCont.Parent = aBoxH
+
+    local aTrBg = Instance.new("Frame")
+    aTrBg.Size = UDim2.new(1, -50, 0, 5)
+    aTrBg.Position = UDim2.new(0, 0, 0.5, -2.5)
+    aTrBg.BackgroundColor3 = ColorDarkGray
+    aTrBg.Parent = aSlCont
+    Instance.new("UICorner", aTrBg).CornerRadius = UDim.new(1, 0)
+
+    local aTrFl = Instance.new("Frame")
+    aTrFl.Size = UDim2.new(0.2, 0, 1, 0)
+    aTrFl.BackgroundColor3 = ColorWhite
+    aTrFl.Parent = aTrBg
+    Instance.new("UICorner", aTrFl).CornerRadius = UDim.new(1, 0)
+
+    local aTh = Instance.new("Frame")
+    aTh.Size = UDim2.new(0, 18, 0, 18)
+    aTh.Position = UDim2.new(0.2, -9, 0.5, -9)
+    aTh.BackgroundColor3 = ColorWhite
+    aTh.Parent = aTrBg
+    Instance.new("UICorner", aTh).CornerRadius = UDim.new(1, 0)
+
+    local aThHit = Instance.new("TextButton")
+    aThHit.Size = UDim2.new(2, 0, 3, 0)
+    aThHit.Position = UDim2.new(0.5, -1, 0.5, -1.5)
+    aThHit.BackgroundTransparency = 1
+    aThHit.Text = ""
+    aThHit.Parent = aTh
+
+    local aVb = Instance.new("TextLabel")
+    aVb.Size = UDim2.new(0, 40, 0, 28)
+    aVb.Position = UDim2.new(1, -40, 0.5, -14)
+    aVb.BackgroundColor3 = ColorBgDark
+    aVb.Text = tostring(Config.AimAlturaExtra)
+    aVb.TextColor3 = ColorWhite
+    aVb.Font = Enum.Font.GothamBold
+    aVb.TextSize = 13
+    aVb.Parent = aSlCont
+    Instance.new("UICorner", aVb).CornerRadius = UDim.new(0, 4)
+
+    local minA, maxA = -2, 5
+    local dragA = false
+    local function updA(v)
+        local p = math.clamp((v-minA)/(maxA-minA),0,1)
+        aTh.Position = UDim2.new(p,-9,0.5,-9)
+        aTrFl.Size = UDim2.new(p,0,1,0)
+        aVb.Text = tostring(v)
+        Config.AimAlturaExtra = v
+    end
+    local function procA(input)
+        local p = math.clamp((input.Position.X - aTrBg.AbsolutePosition.X)/aTrBg.AbsoluteSize.X,0,1)
+        updA(math.floor(minA + (maxA-minA)*p + 0.5))
+    end
+    aThHit.MouseButton1Down:Connect(function() dragA = true end)
+    aTrBg.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragA = true; procA(input)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragA = false end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragA and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then procA(input) end
+    end)
+    updA(Config.AimAlturaExtra)
+
+    local function updateAimUI()
+        if Config.AimLockAtivo then
+            if aimAlvo then
+                aStatus.Text = "🔒 Travado: " .. aimAlvo.Name
+                aStatus.TextColor3 = ColorGreen
+            else
+                aStatus.Text = "🔍 Buscando alvo..."
+                aStatus.TextColor3 = Color3.fromRGB(255, 200, 50)
+            end
+        else
+            aStatus.Text = "Desativado"
+            aStatus.TextColor3 = ColorGray
+        end
+    end
+    atualizarUIAimLock = updateAimUI
+    updateAimUI()
+
+    local kt = Instance.new("TextLabel")
+    kt.Size = UDim2.new(1, -60, 0, 35)
+    kt.Position = UDim2.new(0, 30, 0, 25)
+    kt.BackgroundTransparency = 1
+    kt.Text = "Teclas"
+    kt.TextColor3 = ColorWhite
+    kt.Font = Enum.Font.GothamBold
+    kt.TextSize = 24
+    kt.TextXAlignment = Enum.TextXAlignment.Left
+    kt.Parent = pageKeys
+
+    local ks = Instance.new("TextLabel")
+    ks.Size = UDim2.new(1, -60, 0, 20)
+    ks.Position = UDim2.new(0, 30, 0, 60)
+    ks.BackgroundTransparency = 1
+    ks.Text = "Clique no botão e aperte a nova tecla (4s de timeout)"
+    ks.TextColor3 = ColorGray
+    ks.Font = Enum.Font.Gotham
+    ks.TextSize = 13
+    ks.TextXAlignment = Enum.TextXAlignment.Left
+    ks.Parent = pageKeys
+
+    local function createKeybind(yPos, labelText, getKey, setKey)
+        local box = Instance.new("Frame")
+        box.Size = UDim2.new(1, -60, 0, 55)
+        box.Position = UDim2.new(0, 30, 0, yPos)
+        box.BackgroundColor3 = ColorBox
+        box.Parent = pageKeys
+        Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+
+        local l = Instance.new("TextLabel")
+        l.Size = UDim2.new(1, -180, 1, 0)
+        l.Position = UDim2.new(0, 20, 0, 0)
+        l.BackgroundTransparency = 1
+        l.Text = labelText
+        l.TextColor3 = ColorWhite
+        l.Font = Enum.Font.GothamBold
+        l.TextSize = 14
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.Parent = box
+
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(0, 140, 0, 32)
+        btn.Position = UDim2.new(1, -160, 0.5, -16)
+        btn.BackgroundColor3 = ColorBgDark
+        btn.TextColor3 = ColorWhite
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 13
+        btn.Text = getKey().Name
+        btn.Parent = box
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+
+        btn.MouseButton1Click:Connect(function()
+            cancelarBind()
+            btn.Text = "[...]"
+            btn.BackgroundColor3 = ColorDarkGray
+            capturingKey = true
+            local tokenAtual = bindTimeoutToken + 1
+            bindTimeoutToken = tokenAtual
+
+            bindConn = UserInputService.InputBegan:Connect(function(input, gp)
+                if gp then return end
+                if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+                setKey(input.KeyCode)
+                btn.Text = input.KeyCode.Name
+                btn.BackgroundColor3 = ColorBgDark
+                capturingKey = false
+                if bindConn then pcall(function() bindConn:Disconnect() end); bindConn = nil end
+                print(("🔑 %s => %s"):format(labelText, input.KeyCode.Name))
+            end)
+
+            task.delay(4, function()
+                if bindTimeoutToken ~= tokenAtual then return end
+                if capturingKey then
+                    capturingKey = false
+                    if bindConn then pcall(function() bindConn:Disconnect() end); bindConn = nil end
+                    btn.Text = getKey().Name
+                    btn.BackgroundColor3 = ColorBgDark
+                    print(("⏱️ Timeout no bind de '%s'"):format(labelText))
+                end
+            end)
+        end)
+    end
+
+    createKeybind(100, "Toggle Auto Parry",
+        function() return Config.TeclaToggleParry end,
+        function(k) Config.TeclaToggleParry = k end)
+    createKeybind(165, "Toggle Aim Lock",
+        function() return Config.TeclaToggleAim end,
+        function(k) Config.TeclaToggleAim = k end)
+    createKeybind(230, "Próximo Alvo (Aim)",
+        function() return Config.TeclaNextAim end,
+        function(k) Config.TeclaNextAim = k end)
+    createKeybind(295, "Tecla de Parry (enviada ao jogo)",
+        function() return Config.TeclaParry end,
+        function(k) Config.TeclaParry = k end)
+end
+
+criarPainel()
+print("🚀 APOKALYPSE carregado | R genéricos (Action3/Action4) + Destroyer R whitelist sem checagem de velocidade")
+
+end)
+
+if not success then
+    warn("🚨 O SCRIPT DEU ERRO (Copie isso e me envie):")
+    warn(err)
+end
